@@ -590,6 +590,69 @@ test('production adapter uses the published tag endpoint for replay and does not
   assert.equal(requested.length, 1);
 });
 
+test('production adapter reuses the created draft release id when list endpoints lag behind', async () => {
+  const requested = [];
+  const draft = {
+    id: 504,
+    tag_name: 'pacman-0.7.18',
+    draft: true,
+    prerelease: false,
+    body: 'pinned draft identity',
+    assets: [],
+  };
+  let assetBytes = null;
+  const { api } = createPublicationRuntime(identity, {
+    token: 'stub-token',
+    dispatchToken: 'stub-dispatch-token',
+    fetch: async (url, options = {}) => {
+      const target = String(url);
+      requested.push({ method: options.method ?? 'GET', url: target });
+      if (target === 'https://api.github.com/repos/saintdle/helm-charts/releases' && options.method === 'POST') {
+        return new Response(JSON.stringify(draft), { status: 201 });
+      }
+      if (target === 'https://api.github.com/repos/saintdle/helm-charts/releases/504' && (options.method ?? 'GET') === 'GET') {
+        return new Response(JSON.stringify({
+          ...draft,
+          assets: assetBytes ? [{ name: 'pacman-0.7.18.tgz', url: 'https://api.github.com/repos/saintdle/helm-charts/releases/assets/99' }] : [],
+        }), { status: 200 });
+      }
+      if (target === 'https://uploads.github.com/repos/saintdle/helm-charts/releases/504/assets?name=pacman-0.7.18.tgz' && options.method === 'POST') {
+        assetBytes = Buffer.from(options.body);
+        return new Response(JSON.stringify({ id: 99, name: 'pacman-0.7.18.tgz' }), { status: 201 });
+      }
+      if (target === 'https://api.github.com/repos/saintdle/helm-charts/releases/assets/99') {
+        return new Response(assetBytes, { status: 200 });
+      }
+      if (target === 'https://api.github.com/repos/saintdle/helm-charts/releases/504' && options.method === 'PATCH') {
+        draft.draft = false;
+        draft.body = JSON.parse(options.body).body;
+        return new Response(JSON.stringify(draft), { status: 200 });
+      }
+      // Simulate GitHub API eventual consistency: newly created draft is not yet in tag or list responses.
+      if (target.endsWith('/releases/tags/pacman-0.7.18')) return new Response('Not Found', { status: 404 });
+      if (target.includes('/releases?')) return new Response(JSON.stringify([]), { status: 200 });
+      throw new Error(`unexpected fixture request: ${options.method ?? 'GET'} ${target}`);
+    },
+  });
+
+  const created = await api.createRelease('pacman-0.7.18', {
+    title: 'pacman 0.7.18',
+    body: draft.body,
+    distributionCommit: identity.distributionCommit,
+    draft: true,
+  });
+  assert.equal(created.id, 504);
+
+  const payload = Buffer.from('exact-package-bytes');
+  await api.uploadReleaseAsset('pacman-0.7.18', 'pacman-0.7.18.tgz', payload);
+  assert.deepEqual(await api.getReleaseAsset('pacman-0.7.18', 'pacman-0.7.18.tgz'), payload);
+  await api.publishRelease('pacman-0.7.18', 'published notes');
+  const published = await api.getRelease('pacman-0.7.18');
+  assert.equal(published.draft, false);
+  assert.equal(published.body, 'published notes');
+  assert.equal(requested.some((entry) => entry.url.includes('/releases?')), false);
+});
+
 test('production repository_dispatch rejects the old 11-field payload and accepts the bounded v1 envelope', async () => {
   const requests = [];
   const { api } = createPublicationRuntime(identity, {
