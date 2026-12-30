@@ -480,7 +480,26 @@ export function createLiveAdapter(inputIdentity, dependencies = {}) {
     return includeHeaders ? { data, headers: response.headers } : data;
   }
 
+  const createdReleaseIds = new Map();
+
+  function rememberCreatedRelease(tag, release) {
+    if (release?.id != null && release.tag_name === tag) {
+      createdReleaseIds.set(tag, release.id);
+    }
+    return release;
+  }
+
   async function getRelease(tag) {
+    const createdId = createdReleaseIds.get(tag);
+    if (createdId != null) {
+      const byId = await request(`${apiBase}/repos/${repo}/releases/${encodeURIComponent(String(createdId))}`, { allowNotFound: true });
+      if (byId) {
+        if (byId.tag_name !== tag) fail(`release lookup for ${tag} returned a different tag`);
+        return byId;
+      }
+      createdReleaseIds.delete(tag);
+    }
+
     const published = await request(`${apiBase}/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`, { allowNotFound: true });
     if (published) {
       if (published.tag_name !== tag) fail(`release lookup for ${tag} returned a different tag`);
@@ -567,8 +586,13 @@ export function createLiveAdapter(inputIdentity, dependencies = {}) {
         draft: details.draft ?? false,
         prerelease: false,
       };
-      try { return await request(`${apiBase}/repos/${repo}/releases`, { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } }); }
-      catch (error) {
+      try {
+        return rememberCreatedRelease(tag, await request(`${apiBase}/repos/${repo}/releases`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+          headers: { 'Content-Type': 'application/json' },
+        }));
+      } catch (error) {
         const existing = await getRelease(tag);
         if (existing) return existing;
         throw error;
